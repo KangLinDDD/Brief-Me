@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Brief Me",
+    "description": "内置 analysis-guard、change-guard 两个 skill；改文件前要求先用 brief_me 声明范围，否则拒绝 write/edit/apply_patch。"
+  }
+}
