@@ -1,6 +1,6 @@
 {
   "name": "dsh-brief-me",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A DeepSeek Harness plugin that makes the agent brief you first: scope before edits, evidence before conclusions. Bundles analysis-guard and change-guard.",
   "type": "module",
   "main": "index.js",
