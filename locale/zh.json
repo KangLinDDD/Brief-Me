@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Brief Me",
-    "description": "把 analysis-guard、change-guard 做成运行时门禁：分析模式禁写，改动前要 brief_me 声明范围并先读文件，交付前检查结构，再用独立模型复审证据、根因和改动范围。"
+    "description": "内置 analysis-guard 和 change-guard 两个 skill：回答类任务加载 analysis-guard，改文件前加载 change-guard；规则都在 skill 正文里，不做运行时校验。"
   }
 }

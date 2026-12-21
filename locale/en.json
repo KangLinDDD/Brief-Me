@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Brief Me",
-    "description": "Runs analysis-guard and change-guard as gates: analysis blocks writes, edits need a brief_me scope and a prior read, answers need required structure, and an independent model reviews evidence, root cause and change scope."
+    "description": "Bundles the analysis-guard and change-guard skills. Load analysis-guard for answer-only work and change-guard before editing files; the rules live entirely in the skill text."
   }
 }
