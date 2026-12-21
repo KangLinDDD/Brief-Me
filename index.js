@@ -1,13 +1,22 @@
-import { readFileSync } from "node:fs"
+import { randomUUID } from "node:crypto"
+import { existsSync, readFileSync } from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import {
   BRIEF_TOOL,
-  CHANGE_GUARD_SKILL,
   WRITE_TOOLS,
   checkWriteGate,
+  missingOutputSections,
   normalizeBriefArgs,
+  summarizeTurn,
 } from "./lib/gate.js"
+import {
+  buildReviewPrompt,
+  parseReviewVerdict,
+  REVIEW_LIMITS,
+  REVIEW_SYSTEM_PROMPT,
+  verifyLocalCitations,
+} from "./lib/review.js"
 
 export const name = "brief-me"
 export const inject = ["skills", "tools"]
@@ -110,6 +119,173 @@ function deny(code, reason) {
   return { kind: "deny", reason, info: { name: "BriefMeGateError", code } }
 }
 
+const REVIEW_REWORK_LABEL = "重新拦截并返工"
+const REVIEW_ALLOW_LABEL = "放行"
+const REVIEW_EXPAND_LABEL = "继续核验"
+const REVIEW_SKIP_OVERFLOW_LABEL = "不继续，放行"
+const MAX_REVIEW_ROUNDS = 2
+
+function steerBriefMe(agent, text) {
+  agent.steer({
+    id: randomUUID(),
+    role: "user",
+    content: [{ type: "text", text }],
+    source: { kind: "brief-me" },
+  })
+}
+
+function reviewRouteOf(ctx, agent) {
+  try {
+    const current = agent?.model?.current?.()
+    if (current?.provider && current?.model) return current
+  } catch {
+    // Fall through to the other route sources.
+  }
+  try {
+    const config = agent?.session?.requestHeader?.()?.config
+    if (config?.provider && config?.model) {
+      return { provider: config.provider, model: config.model }
+    }
+  } catch {
+    // Fall through to the default selection.
+  }
+  try {
+    const selection = ctx.get?.("agentDefaultModel")?.currentSelection?.()
+    if (selection?.provider && selection?.model) return selection
+  } catch {
+    // No route is available.
+  }
+  return undefined
+}
+
+function reviewSteerText(issues) {
+  return [
+    "Brief Me 独立复审未通过，用户选择重新拦截并要求返工。复审意见：",
+    ...issues.map((issue, index) => `${index + 1}. ${issue}`),
+    "请针对这些问题补齐证据或修正结论，然后重新给出最终回答。这是自动复审反馈，不是用户的新需求。",
+  ].join("\n")
+}
+
+async function reviewWithModel(ctx, agent, state, excerpts, signal) {
+  const llm = ctx.get?.("llm")
+  if (!llm || typeof llm.stream !== "function") return undefined
+  const route = reviewRouteOf(ctx, agent)
+  if (!route) return undefined
+
+  const prompt = buildReviewPrompt({
+    mode: state.mode,
+    userText: state.lastUserText,
+    briefs: state.briefs,
+    readFiles: [...state.readFiles],
+    mutatedFiles: [...state.mutatedFiles],
+    answer: state.lastAssistantText,
+    excerpts,
+  })
+
+  let raw = ""
+  let finished = false
+  try {
+    const stream = llm.stream({
+      provider: route.provider,
+      model: route.model,
+      system: REVIEW_SYSTEM_PROMPT,
+      messages: [{ role: "user", content: [{ type: "text", text: prompt }] }],
+      temperature: 0,
+      maxTokens: 700,
+      sessionId: agent.session?.id,
+      purpose: "brief-me-review",
+      signal,
+    })
+    for await (const chunk of stream) {
+      if (signal?.aborted) return undefined
+      if (chunk?.type === "text-delta" && typeof chunk.text === "string") raw += chunk.text
+      if (chunk?.type === "finish") {
+        if (chunk.reason?.kind !== "stop") return undefined
+        finished = true
+      }
+    }
+  } catch {
+    return undefined
+  }
+  if (!finished) return undefined
+  return parseReviewVerdict(raw)
+}
+
+async function askUserToRework(ctx, agent, issues, signal) {
+  const userQuestions = ctx.get?.("userQuestions")
+  if (!userQuestions || typeof userQuestions.ask !== "function") return false
+  try {
+    const answer = await userQuestions.ask({
+      agent,
+      signal,
+      questions: [
+        {
+          id: "brief-me-review",
+          header: "Brief Me 复审未通过",
+          question: "独立复审发现了下面这些问题。要重新拦截，让模型按复审意见返工吗？",
+          detail: issues.map((issue, index) => `${index + 1}. ${issue}`).join("\n"),
+          options: [
+            {
+              label: REVIEW_REWORK_LABEL,
+              description: "把复审意见发回模型，让它修正后再结束。",
+            },
+            {
+              label: REVIEW_ALLOW_LABEL,
+              description: "保持当前回答，直接结束这一轮。",
+            },
+          ],
+        },
+      ],
+    })
+    const item =
+      answer?.answers?.find?.((entry) => entry?.id === "brief-me-review") ?? answer?.answers?.[0]
+    if (item?.selected?.includes?.(REVIEW_REWORK_LABEL)) return true
+    if (typeof item?.custom === "string" && item.custom.trim()) return true
+    return false
+  } catch {
+    return false
+  }
+}
+
+async function askUserToExpandCitations(ctx, agent, count, signal) {
+  const userQuestions = ctx.get?.("userQuestions")
+  if (!userQuestions || typeof userQuestions.ask !== "function") return false
+  try {
+    const answer = await userQuestions.ask({
+      agent,
+      signal,
+      questions: [
+        {
+          id: "brief-me-citation-overflow",
+          header: "Brief Me 引用超出核验上限",
+          question:
+            `本轮还有 ${count} 处本地引用超出核验上限（默认最多 ${REVIEW_LIMITS.maxRefs} 处 / ` +
+            `${REVIEW_LIMITS.maxExcerptChars} 字符）。要继续核验吗？`,
+          detail:
+            "继续核验只放宽本轮引用核验的上限，会把其余引用也纳入核验并继续语义复审；" +
+            "不继续则跳过本轮语义复审，直接放行。",
+          options: [
+            {
+              label: REVIEW_EXPAND_LABEL,
+              description: "只本轮放宽上限，核对其余引用后继续语义复审；会多消耗 token。",
+            },
+            {
+              label: REVIEW_SKIP_OVERFLOW_LABEL,
+              description: "不再核验，跳过本轮语义复审，直接结束这一轮。",
+            },
+          ],
+        },
+      ],
+    })
+    const item =
+      answer?.answers?.find?.((entry) => entry?.id === "brief-me-citation-overflow") ??
+      answer?.answers?.[0]
+    return item?.selected?.includes?.(REVIEW_EXPAND_LABEL) === true
+  } catch {
+    return false
+  }
+}
+
 export function apply(ctx) {
   for (const skillName of SKILL_NAMES) {
     const skill = readBundledSkill(skillName)
@@ -153,6 +329,8 @@ export function apply(ctx) {
     },
   })
 
+  const verifiedWrites = new WeakSet()
+
   ctx.on("tools/pre-execute", async (exec, next) => {
     if (!WRITE_TOOLS.has(exec.name)) return next()
 
@@ -172,13 +350,136 @@ export function apply(ctx) {
     }
     if (exec.signal?.aborted) return { kind: "cancel" }
 
+    const cwd = cwdOf(ctx, session)
     const verdict = checkWriteGate({
       toolName: exec.name,
       args: exec.arguments,
       events,
-      cwd: cwdOf(ctx, session),
+      cwd,
+      exists: (target) => existsSync(path.resolve(cwd, target)),
     })
     if (!verdict.allowed) return deny(verdict.code, verdict.reason)
+    verifiedWrites.add(exec)
+    if (verdict.confirmation) {
+      const downstream = await next()
+      if (downstream.kind !== "allow") return downstream
+      if (exec.signal?.aborted) return { kind: "cancel" }
+      return {
+        kind: "ask",
+        reason: verdict.confirmation.reason,
+        displayReason: verdict.confirmation.displayReason,
+      }
+    }
     return next()
+  })
+
+  ctx.tools.guard((exec) => {
+    if (!WRITE_TOOLS.has(exec.name) || verifiedWrites.has(exec)) return undefined
+    return {
+      reason: "Brief Me 门禁：这次写文件调用没有经过 Brief Me 的前置核验，已拒绝以免绕过。",
+      info: { name: "BriefMeGateError", code: "BRIEF_ME_NOT_VERIFIED" },
+    }
+  })
+
+  const nudgedTurns = new WeakMap()
+  const reviewStates = new WeakMap()
+
+  ctx.on("agent/turn-stopping", async ({ agent, turn, signal }) => {
+    if (signal?.aborted) return
+    const session = agent?.session
+    if (!session) return
+
+    let events
+    try {
+      events = await session.readEvents()
+    } catch {
+      return
+    }
+    const state = summarizeTurn(events)
+    if (!state.mode || !state.lastAssistantText) return
+
+    const missing = missingOutputSections(state.mode, state.lastAssistantText, {
+      mutated: state.mutationCount > 0,
+    })
+    if (missing.length > 0) {
+      if (nudgedTurns.get(session) === turn) return
+      nudgedTurns.set(session, turn)
+      try {
+        steerBriefMe(
+          agent,
+          `Brief Me 输出检查：本次最终回答缺少这些必需内容：${missing.join("、")}。` +
+            `请按刚加载的 guard skill 的输出格式补齐，然后重新给出最终回答。` +
+            `这是自动检查的纠偏提醒，不是用户的新需求。`,
+        )
+      } catch {
+        // A failed steering attempt must not break the turn.
+      }
+      return
+    }
+
+    const userQuestions = ctx.get?.("userQuestions")
+    if (!userQuestions || typeof userQuestions.ask !== "function") return
+
+    let review = reviewStates.get(session)
+    if (!review || review.turn !== turn) {
+      review = { turn, rounds: 0, done: false, overflowAsked: false, expanded: false }
+      reviewStates.set(session, review)
+    }
+    if (review.done) return
+    if (review.rounds >= MAX_REVIEW_ROUNDS) return
+
+    const cwd = cwdOf(ctx, session)
+    let citations = verifyLocalCitations(
+      state.lastAssistantText,
+      cwd,
+      review.expanded ? { maxRefs: Infinity, maxExcerptChars: Infinity } : undefined,
+    )
+    if (citations.problems.length === 0 && citations.overflow > 0) {
+      if (review.expanded || review.overflowAsked) {
+        review.done = true
+        return
+      }
+      review.overflowAsked = true
+      const expand = await askUserToExpandCitations(ctx, agent, citations.overflow, signal)
+      if (signal?.aborted) return
+      if (!expand) {
+        review.done = true
+        return
+      }
+      review.expanded = true
+      citations = verifyLocalCitations(state.lastAssistantText, cwd, {
+        maxRefs: Infinity,
+        maxExcerptChars: Infinity,
+      })
+    }
+    let verdict
+    if (citations.problems.length > 0) {
+      verdict = { verdict: "fail", issues: citations.problems.slice(0, 3) }
+    } else {
+      review.rounds += 1
+      try {
+        verdict = await reviewWithModel(ctx, agent, state, citations.excerpts, signal)
+      } catch {
+        verdict = undefined
+      }
+    }
+    if (signal?.aborted) return
+    if (!verdict || verdict.verdict !== "fail") {
+      review.done = true
+      return
+    }
+
+    const rework = await askUserToRework(ctx, agent, verdict.issues, signal)
+    if (signal?.aborted) return
+    if (!rework) {
+      review.done = true
+      return
+    }
+
+    try {
+      steerBriefMe(agent, reviewSteerText(verdict.issues))
+    } catch {
+      // A failed steering attempt must not break the turn.
+    }
   })
 }
